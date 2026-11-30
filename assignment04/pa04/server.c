@@ -19,6 +19,30 @@ static void usage(void) {
 	fprintf(stderr, "usage: ./netpipe-server PORT\n");
 }
 
+static int parse_port(const char *text, int *port) {
+	const unsigned char *digit;
+	char *end;
+	long value;
+
+	if (text == NULL || *text == '\0') {
+		return -1;
+	}
+	for (digit = (const unsigned char *)text; *digit != '\0'; digit++) {
+		if (*digit < '0' || *digit > '9') {
+			return -1;
+		}
+	}
+
+	errno = 0;
+	value = strtol(text, &end, 10);
+	if (errno == ERANGE || end == text || *end != '\0' ||
+	    value < 1024 || value > 65535) {
+		return -1;
+	}
+	*port = (int)value;
+	return 0;
+}
+
 static void request_shutdown(int sigNo) {
 	(void)sigNo;
 	shutdown_requested = 1;
@@ -30,7 +54,7 @@ static int install_signal_handlers(void) {
 	action.sa_flags = 0;
 	
 	if (sigemptyset(&action.sa_mask) == -1) {
-		perror("sigempytset");
+		perror("sigemptyset");
 		return -1;
 	}
 	if (sigaction(SIGINT, &action, NULL) == -1) {
@@ -53,8 +77,8 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
-	int port = atoi(argv[1]);
-	if (port < 1024 || port > 65535) {
+	int port;
+	if (parse_port(argv[1], &port) == -1) {
 		usage();
 		return 2;
 	}
@@ -90,14 +114,16 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 	
-	fprintf(stdout, "listening on 127.0.0.1:%d\n", port);
-	fflush(stdout);
+	fprintf(stderr, "listening on 127.0.0.1:%d\n", port);
 	exit_status = 0;
 	
 	while (!shutdown_requested) {
 		int peer_fd = accept(listener_fd, NULL, NULL);
 		if (peer_fd == -1) {
 			if (errno == EINTR) {
+				if (shutdown_requested) {
+					break;
+				}
 				continue;	// retry
 			}
 			perror("accept");
@@ -113,7 +139,7 @@ int main(int argc, char **argv)
 cleanup:
 	if (listener_fd != -1 && close(listener_fd) == -1) {
 		perror("close(listener)");
-		exit_status = (exit_status == 0) ? 1 : 0;
+		exit_status = 1;
 	}
 	return exit_status;
 }

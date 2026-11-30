@@ -15,11 +15,36 @@ static void usage(void) {
 	fprintf(stderr, "usage: ./netpipe-client PORT\n");
 }
 
+static int parse_port(const char *text, int *port) {
+	const unsigned char *digit;
+	char *end;
+	long value;
+
+	if (text == NULL || *text == '\0') {
+		return -1;
+	}
+	for (digit = (const unsigned char *)text; *digit != '\0'; digit++) {
+		if (*digit < '0' || *digit > '9') {
+			return -1;
+		}
+	}
+
+	errno = 0;
+	value = strtol(text, &end, 10);
+	if (errno == ERANGE || end == text || *end != '\0' ||
+	    value < 1024 || value > 65535) {
+		return -1;
+	}
+	*port = (int)value;
+	return 0;
+}
+
 static int write_all(int fd, const void *buffer, size_t length, const char *description) {
+	const char *bytes = buffer;
 	size_t written = 0;
 
 	while (written < length) {
-		ssize_t n = write(fd, buffer + written, length - written);
+		ssize_t n = write(fd, bytes + written, length - written);
 		if (n == -1) {
 			if (errno == EINTR) {
 				continue; // retry on interrupt
@@ -28,7 +53,8 @@ static int write_all(int fd, const void *buffer, size_t length, const char *desc
 			return -1;
 		}
 		if (n == 0) {
-			fprintf(stderr, "%s returned 0 with bytes remaining %s\n", description);
+			fprintf(stderr, "%s returned 0 with %zu bytes remaining\n",
+			        description, length - written);
 			return -1;
 		}
 		written += (size_t)n;
@@ -58,8 +84,8 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
-	int port = atoi(argv[1]);
-	if (port < 1024 || port > 65535) {
+	int port;
+	if (parse_port(argv[1], &port) == -1) {
 		usage();
 		return 2;
 	}
@@ -128,7 +154,7 @@ int main(int argc, char **argv)
 cleanup:
 	if (fd != -1 && close(fd) == -1) {
 		perror("close(socket)");
-		exit_status = (exit_status == 0) ? 1 : 0;
+		exit_status = 1;
 	}
 	return exit_status;
 }
