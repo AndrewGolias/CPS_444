@@ -2,8 +2,6 @@
 
 ## Build and Source Organization
 
-Cleaning repository and creating executables from Makefile:
-
 ```sh
 $ make clean
 rm -f netpipe-server netpipe-client
@@ -16,57 +14,37 @@ cc -Wall -Wextra -std=c17 -g -o netpipe-server server.o pipeline.o
 cc -Wall -Wextra -std=c17 -g -c -o client.o client.c
 ```
 
-+ `netpipe-server` links `server.o` and `pipeline.o`
-+ `netpipe-client` links `client.o`
----
-The object rules declare their source and header dependencies, so a changed `pipeline.h` rebuilds both server-side objects and the server, while a changed `client.c` rebuilds the client. `make clean` removes the two binaries and all three object files. The source/build organization is:
+> `netpipe-server` links `server.o` and `pipeline.o`
 
-+ `server.c` parses the server port, installs SIGINT/SIGTERM handlers, creates and binds the loopback listening socket, accepts clients sequentially, calls `run_pipeline`, and closes the listener on exit
-+ `client.c` parses the client port, connects to loopback, copies stdin bytes to the socket, half-closes its sending direction, copies the reply to stdout, and closes the socket
-+ `pipeline.c` creates the anonymous pipe, forks and configures the `sort` and `uniq -c` children, closes descriptors, and waits for both child statuses
-+ `pipeline.h` declares `run_pipeline`, the interface shared by `server.c` and `pipeline.c`
-+ `Makefile` contains the separate compile/link rules and `clean` target
+> `netpipe-client` links `client.o`
+
++ `server.c` - Validates the port, creates the loopback listener, accepts clients sequentially, handles SIGINT/SIGTERM, and closes the listener
++ `client.c` - Connects to loopback, copies stdin to the socket, half-closes its sending direction, copies the reply to stdout, and closes the socket
++ `pipeline.c` - Creates the pipe, forks/configures `sort` and `uniq -c`, closes descriptors, and checks/reaps both children
++ `pipeline.h` - Declares the `run_pipeline` interface used by the server
++ `Makefile` - Builds separate server/client executables from object files and removes generated files with `make clean`
+
+The Makefile uses `-Wall -Wextra -std=c17 -g`; the server links `server.o` and `pipeline.o`, while the client links `client.o`. Both programs accept one port consisting only of decimal digits, from 1024 through 65535. They use `strtol` with full-string and range checks; invalid usage prints to stderr and exits 2. The server binds to `127.0.0.1`, enables `SO_REUSEADDR`, and listens with backlog 5.
 
 ## Protocol and Descriptor Design
 
-Both executables accept exactly one port argument in the intended interface `./netpipe-server PORT` or `./netpipe-client PORT`. The server creates an IPv4
-TCP stream socket, enables `SO_REUSEADDR`, binds to `127.0.0.1` at the selected port, and listens with a backlog of 5. It accepts one connected socket at a time. For every accepted connection, it calls `run_pipeline`. After the two children finish, it accepts the next client unless shutdown was requested. One server process is designed to handle repeated sequential requests, not simultaneous pipelines.
+One connection carries one request:
 
-For a connection, the data path is:
-
-```
-client stdin
-    -> client TCP socket (request bytes)
-    -> server accepted socket / sort stdin
-    -> sort stdout / anonymous pipe
-    -> uniq -c stdin
-    -> uniq -c stdout / server accepted socket
-    -> client TCP socket (response bytes)
-    -> client stdout
+```text
+client stdin -> TCP -> sort stdin
+sort stdout -> anonymous pipe -> uniq -c stdin
+uniq -c stdout -> TCP -> client stdout
 ```
 
-+ The client uses a 4096-byte buffer and loops on `read` until EOF. Its `write_all` helper handles partial writes and retries interrupted system calls.
-+ Once stdin reaches EOF, it calls `shutdown(fd, SHUT_WR)`: this sends a TCP end-of-stream to the server while preserving the client's receive direction.
-+ The client then reads until the server closes its response direction and writes those response bytes unchanged to stdout. It sends no protocol header or
-command. The fixed server-side pipeline is `sort | uniq -c`. Standard output contains response bytes only, diagnostics and usage text are sent to stderr.
+Requests are newline-delimited text; the server does not add a header or interpret client input as a command. The client transfers bytes in 4096-byte chunks, handling partial writes and `EINTR`. When stdin reaches EOF, it calls `shutdown(fd, SHUT_WR)`: the server sees request EOF while the client can still receive the result. The server runs the fixed `sort | uniq -c` pipeline, returns its output bytes without a header, waits for both children, then accepts another client. It handles one client at a time. Client output is reserved for response bytes; usage and error messages go to stderr. The server's startup message also goes to stderr.
 
-The implementation relies on `sort` and `uniq -c` treating newline-terminated input as lines. `sort` must consume the complete request before it can finish and close its pipe output; then `uniq -c` sees EOF, emits the counts, and exits. The network response is just those pipeline output bytes, with no separate success/error header. A successful client transfer therefore does not by itself prove that both server children exited successfully. Instead, the server checks and reports their statuses on its own stderr.
-
-Descriptor ownership for each request (the accepted socket is `peer_fd`; the pipe has a read end `pipe_fd[0]` and write end `pipe_fd[1]`):
-
-| Process | Keeps/uses | Closes |
+| Process | Uses | Closes after `dup2`/fork |
 | --- | --- | --- |
-| Server parent | Listening socket while accepting; child PIDs while managing the request | Its copies of both pipe ends and `peer_fd` after both forks; listener when the server exits |
-| `sort` child | `peer_fd` duplicated onto stdin; pipe write end duplicated onto stdout; stderr remains inherited | Original `peer_fd`, both original pipe descriptors, and inherited listener after `dup2`; then `execvp("sort", ...)` |
-| `uniq -c` child | Pipe read end duplicated onto stdin; `peer_fd` duplicated onto stdout; stderr remains inherited | Original `peer_fd`, both original pipe descriptors, and inherited listener after `dup2`; then `execvp("uniq", ...)` |
+| Server parent | Listening socket and child PIDs | Its copies of both pipe ends and the accepted client socket; listener on shutdown |
+| `sort` child | Client socket as stdin; pipe write end as stdout | Original client socket, both original pipe ends, and listener |
+| `uniq -c` child | Pipe read end as stdin; client socket as stdout | Original client socket, both original pipe ends (including the unused write end), and listener |
 
-The children also inherit the server's standard descriptors. The listener must be closed in both children so they cannot keep the listening endpoint alive. The server parent closes its accepted socket after forking because the children own the data path. The sort child has no socket output; the uniq child has no pipe output. Closing unused duplicates is part of the protocol: EOF is visible only after every open copy of a pipe write end is closed.
-
-`wait_for_child` retries `waitpid` after `EINTR`. It uses `WIFEXITED` and `WEXITSTATUS` to distinguish normal exit (and its code) from `WIFSIGNALED`/`WTERMSIG`. A nonzero exit or signal termination is reported to server stderr, and `run_pipeline` returns failure; the accept loop logs the request failure and continues. If creating the second child fails, the code closes the parent's pipe/socket descriptors, sends SIGTERM to the already started sort child, and waits for it.
-
-SIGINT and SIGTERM handlers only set a `volatile sig_atomic_t` shutdown flag. With no `SA_RESTART` flag, an idle `accept` can be interrupted; the loop retries `EINTR`, then checks the flag at its condition and exits. A signal received during a request does not interrupt cleanup of already-started children:
-
-`waitpid` is retried, the request pipeline completes, and the loop checks the flag before accepting another client. The normal cleanup path closes the listening socket.
+Closing every extra pipe write end lets `uniq -c` observe EOF after `sort` exits. Children inherit stderr for diagnostics. The server uses `waitpid`; `WIFEXITED`/`WEXITSTATUS` identify normal exit and its code, while `WIFSIGNALED`/`WTERMSIG` identify signal termination. Failures are reported to server stderr and the accept loop continues if the listener remains usable. SIGINT/SIGTERM handlers only set a `volatile sig_atomic_t` flag. An idle interrupted `accept` exits through cleanup; a signal during a request lets the server finish waiting for its children and then stop accepting clients.
 
 ## Tests and Results
 
@@ -154,14 +132,8 @@ $ kill -TERM 2306142
 
 ## Reflection
 
-1. **Why can an extra pipe write end prevent `uniq -c` from seeing EOF? Which processes close the ends?**
+1. A pipe reader sees EOF only after every descriptor for its write end is closed. The parent closes both ends after forking, the `sort` child closes its unused read end, and the `uniq -c` child closes its unused write end. When `sort` exits, its stdout copy closes too, allowing `uniq -c` to finish. If any parent or child keeps and extra write end open, `uniq -c` will wait until it is closed (possibly forever) for data from a writer.
 
-A pipe reader gets EOF only after every open descriptor referring to the pipe's write end has been closed. After `fork`, the parent and both children initially hold copies of both pipe ends. The sort child duplicates the write end onto stdout, then closes its original pipe descriptors and the read end. The parent closes both of its pipe descriptors after forking. The uniq child duplicates the read end onto stdin, then closes both original pipe descriptors, including its unused write end. When `sort` exits, its stdout copy closes. At that point no write-end references remain, so `uniq -c` reads EOF and finishes. If any parent or child keeps an extra write end open, `uniq -c` can wait forever for data that will never arrive because the kernel still sees a possible writer.
+2. The server needs an EOF sent to its input to know when the complete request has arrived. `shutdown(SHUT_WR)` sends EOF to the server in the client's sending direction, keeping the client's receive direction open. The server can then run the pipeline and complete the request to return the result on the same connection. A full `close` would discard the client's ability to receive the reply, forcing a new connection to be opened.
 
-2. **Why does the client call `shutdown(SHUT_WR)` instead of immediately calling `close`?**
-
-The server needs an EOF on its input to know the complete request has arrived. `shutdown(fd, SHUT_WR)` closes only the client's sending direction, so TCP delivers EOF to the server's socket reader while leaving the client's receiving direction open. The server can then run the pipeline and send the reply over that same connection, which the client continues reading. A full `close` would discard the client's ability to receive that reply.
-
-3. **How does the server learn each child's outcome, and why not reap in the signal handler?**
-
-The parent calls `waitpid` for each known child PID. The returned status is examined with `WIFEXITED`/`WEXITSTATUS` for a normal exit and its code, or `WIFSIGNALED`/`WTERMSIG` for signal termination; a nonzero exit or signal is reported as a failed pipeline. The signal handler only sets `shutdown_requested`. Reaping is left to the normal control flow, which owns the child PIDs and reports each status. Although POSIX permits `waitpid` in a signal handler, using it here could consume a status that the request code is waiting for, and a blocking wait in a handler can delay the shutdown path. The main flow handles the flag and performs the waits in a controlled context, avoiding zombies while preserving status reporting.
+3. The parent waits for each child with `waitpid` and interprets the status with `WIFEXITED`, `WEXITSTATUS`, `WIFSIGNALED`, and `WTERMSIG`. The signal handler only sets the shutdown request flag. Reaping is left to the normal control flow, which owns the child PIDs and reports each status. The flow handles the flag and performs the waits in a single instance, preventing zombines or a race with the request's waits.
