@@ -56,12 +56,12 @@ int main(int argc, char **argv)
 	int exit_status = 1;
 	if (argc != 2) {
 		usage();
-		return 1;
+		return 2;
 	}
 	int port = atoi(argv[1]);
 	if (port < 1024 || port > 65535) {
 		usage();
-		return 1;
+		return 2;
 	}
 	if (ignore_sigpipe() == -1) {
 		return 1;
