@@ -28,18 +28,38 @@ fn info(path: &Path) -> io::Result<()> {
 }
 
 fn transfer(input: &mut impl Read, output: &mut impl Write) -> io::Result<u64> {
-    // Tutorial p. 5.
-    // TODO 2: copy bytes, flush the output, and return the byte count.
-    let _ = (input, output);
-    Err(io::Error::other("transfer not implemented"))
+    // common operations
+    let bytes = io::copy(input, output)?;
+
+    // check for errors flushing buffered output
+    output.flush()?;
+
+    Ok(bytes)
+}
+
+/*  helper function for transfer/copy operations    */
+fn copy_to(input: &mut impl Read, destination: &Path) -> io::Result<()> {
+    if destination == Path::new("-") {
+        let mut out = io::stdout().lock();
+        transfer(input, &mut out)?;
+    } else {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        transfer(input, &mut file)?;
+    }
+    Ok(())
 }
 
 fn copy(source: &Path, destination: &Path) -> io::Result<()> {
-    // Tutorial p. 7: implement TODO 4 helper before TODO 3.
-    // TODO 3: open the input first; support '-' as stdin.
-    // TODO 4: select stdout or exclusively create a destination file.
-    let _ = (source, destination);
-    Err(io::Error::other("copy not implemented"))
+    if source == Path::new("-") {
+        let mut stdin = io::stdin().lock();
+        return copy_to(&mut stdin, destination);
+    } else {
+        let mut file = File::open(source)?;
+        return copy_to(&mut file, destination);
+    }
 }
 
 fn main() -> ExitCode {
@@ -68,8 +88,12 @@ mod tests {
     use super::*;
     #[test]
     fn binary_transfer() {
-        // Tutorial p. 6: complete this before TODOs 3-4.
-        // TODO 5: replace the placeholder with a test of transfer.
-        assert!(false, "test not implemented");
+        let data = b"A\0B\xff\n";
+        let mut input = &data[..];
+        let mut output: Vec<u8> = Vec::new();
+        let count = transfer(&mut input, &mut output).unwrap();
+
+        assert_eq!(count, data.len() as u64);
+        assert_eq!(output, data);
     }
 }
